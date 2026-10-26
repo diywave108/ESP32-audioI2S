@@ -51,6 +51,7 @@ __attribute__((weak)) void audio_process_raw_samples(int32_t* outBuff, int16_t v
 static bool IRAM_ATTR i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx) {
     Audio* audio = static_cast<Audio*>(user_ctx);
     audio->m_dmaFreeDesc.fetch_add(1);
+    audio->m_dmaBuffersSent.fetch_add(1, std::memory_order_release);
     return false; // keine höhere Task geweckt
 }
 
@@ -720,6 +721,7 @@ Audio::Audio(uint8_t i2sPort) {
 
     m_f_I2S_init = false;
     mutex_audioTask = xSemaphoreCreateMutex();
+    mutex_i2s = xSemaphoreCreateMutex();
     mutex_audioTaskIsDecoding = xSemaphoreCreateMutex();
 #if ESP_ARDUINO_VERSION_MAJOR < 4
     clientsecure.setInsecure();
@@ -741,6 +743,7 @@ Audio::~Audio() {
     dsps_fft2r_deinit_fc32();
     vSemaphoreDelete(mutex_audioTask);
     vSemaphoreDelete(mutex_audioTaskIsDecoding);
+    vSemaphoreDelete(mutex_i2s);
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::destroy_decoder() {
@@ -3860,16 +3863,27 @@ void Audio::playChunk() {
     if (m_f_firstChunkCall) {
         m_f_firstChunkCall = false;
         m_dmaFreeDesc = 0;
+        // The previous stream's remainder is dropped here, not in setDefaults(): that runs in the caller's
+        // task, which may be on the other core while this function is between reading and storing these.
+        m_workProcessed = 0;
+        m_workWritten = 0;
+        m_f_i2sRingFull = false;
+        m_f_i2sBypassed = false;
         m_audio_items.mute = m_f_mute;
     }
     bool continueI2S = true;
     m_plCh.err = ESP_OK;
 
-    if (SamplesBuff.bufferFilled()) {
-        if (m_dmaFreeDesc.load(std::memory_order_acquire) > settings.DMA_DESC_NUM) m_dmaFreeDesc = 0; // empty run
-
-        while (m_dmaFreeDesc.load(std::memory_order_acquire) > 0) { // m_dmaFreeDesc is atomic!
-
+    // The I2S driver's own queue of free DMA buffers decides how much is written: each write takes what
+    // the driver accepts without waiting, and a processed chunk the driver did not take in full stays in
+    // m_i2sWorkBuff -- and its samples in SamplesBuff -- until a buffer has played, so nothing is
+    // processed twice and nothing is counted beside the driver. The output keeps the whole ring ahead.
+    // m_dmaFreeDesc paces only the chunks the application takes instead (continueI2S false): one per
+    // buffer played, as before.
+    if (m_dmaFreeDesc.load(std::memory_order_acquire) > settings.DMA_DESC_NUM) m_dmaFreeDesc = 0; // empty run
+    for (;;) {
+        if (m_workWritten == m_workProcessed) {
+            if (m_f_i2sBypassed && m_dmaFreeDesc.load(std::memory_order_acquire) == 0) break;
             //------------------------------------------------------------------------------------------------------
             // RingBuffer -> m_i2sWorkBuff
             //------------------------------------------------------------------------------------------------------
@@ -3888,28 +3902,51 @@ void Audio::playChunk() {
             if (m_f_forceMono) stereo2mono(m_i2sWorkBuff.get(), readWords);
             if (settings.VOLUME_CONTROL) Gain(m_i2sWorkBuff.get(), readWords);
 
+            continueI2S = true;
             audio_process_i2s(m_i2sWorkBuff.get(), (int32_t)readWords, &continueI2S);
-            //--------------------------------------------------------------------------------------------------------
-            // m_i2sWorkBuff -> I2S
-            //--------------------------------------------------------------------------------------------------------
-
-            size_t bytesConsumed = 0;
-            if (continueI2S) {
-                m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), readWords * sizeof(int32_t), &bytesConsumed, 10);
-            } else {
-                bytesConsumed = readWords * sizeof(int32_t);
+            // While the I2S output is fed nothing takes from m_dmaFreeDesc; the pacing starts from none.
+            if (!continueI2S && !m_f_i2sBypassed) m_dmaFreeDesc = 0;
+            m_f_i2sBypassed = !continueI2S;
+            if (m_f_i2sBypassed) {
+                SamplesBuff.bytesRead(readWords);
+                // Stops at 0: the first chunk after written ones was taken without a credit.
+                uint32_t credits = m_dmaFreeDesc.load(std::memory_order_acquire);
+                while (credits > 0 && !m_dmaFreeDesc.compare_exchange_weak(credits, credits - 1, std::memory_order_acq_rel)) {}
+                continue;
             }
-
-            if (bytesConsumed == 0) {
-                AUDIO_LOG_DEBUG("i2s write err={:X} consumed={} freeDesc={}", m_plCh.err, bytesConsumed, m_dmaFreeDesc.load());
-                m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
-                break;
+            m_workProcessed = readWords;
+            m_workWritten = 0;
+        }
+        //--------------------------------------------------------------------------------------------------------
+        // m_i2sWorkBuff -> I2S, as much as the driver has free buffers for
+        //--------------------------------------------------------------------------------------------------------
+        const uint32_t sentBeforeWrite = m_dmaBuffersSent.load(std::memory_order_acquire);
+        if (m_f_i2sRingFull && sentBeforeWrite == m_dmaSentAtRefusal) { // no buffer has played since it was full
+            // A buffer plays every DMA_FRAME_NUM frames; none for several times that long is the DMA not running.
+            const uint32_t bufferMs = settings.DMA_FRAME_NUM * 1000UL / std::max<uint32_t>(m_i2s_std_cfg.clk_cfg.sample_rate_hz, 1);
+            const uint32_t stallMs = std::max<uint32_t>(100, 4 * bufferMs);
+            if (!m_f_dmaStallReported && millis() - m_dmaRefusedAtMs > stallMs) {
+                AUDIO_LOG_ERROR("Writing timeout, no writing event received from ISR for {} ms", millis() - m_dmaRefusedAtMs);
+                m_f_dmaStallReported = true;
             }
-
-            if (bytesConsumed != readWords * sizeof(int32_t)) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int32_t)); }
-
-            SamplesBuff.bytesRead(bytesConsumed / sizeof(int32_t));
-            m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
+            break;
+        }
+        const size_t bytesToWrite = (m_workProcessed - m_workWritten) * sizeof(int32_t);
+        size_t bytesConsumed = 0;
+        xSemaphoreTake(mutex_i2s, portMAX_DELAY); // the write does not wait, so it is held for the copy only
+        m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get() + m_workWritten, bytesToWrite, &bytesConsumed, 0);
+        xSemaphoreGive(mutex_i2s);
+        const size_t wordsWritten = bytesConsumed / sizeof(int32_t);
+        SamplesBuff.bytesRead(wordsWritten);
+        m_workWritten += wordsWritten;
+        if (wordsWritten) m_dmaSentAtWrite = sentBeforeWrite;
+        m_f_i2sRingFull = m_workWritten < m_workProcessed;
+        if (m_f_i2sRingFull) { // no free buffer: the ring is written ahead
+            m_dmaSentAtRefusal = sentBeforeWrite;
+            m_dmaRefusedAtMs = millis();
+            m_f_dmaStallReported = false;
+            if (m_plCh.err == ESP_ERR_TIMEOUT) m_plCh.err = ESP_OK;
+            break;
         }
     }
 
@@ -3917,7 +3954,6 @@ void Audio::playChunk() {
 
     if (m_plCh.err == ESP_ERR_INVALID_ARG) AUDIO_LOG_ERROR("NULL pointer or this handle is not tx handle");
     if (m_plCh.err == ESP_ERR_INVALID_STATE) AUDIO_LOG_ERROR("I2S is not ready to write");
-    if (m_plCh.err == ESP_ERR_TIMEOUT) AUDIO_LOG_ERROR("Writing timeout, no writing event received from ISR within ticks_to_wait");
 
     return;
 }
@@ -6722,6 +6758,7 @@ bool Audio::setSampleRate(uint32_t sampRate) {
     }
     if (m_i2s_items.sampleRate != sampRate) {
         m_i2s_items.sampleRate = sampRate;
+        waitUntilPlayedOut(); // the end of the previous track is still in the DMA ring
         reconfigI2S();
     }
     IIR_calculateCoefficients();
@@ -6799,8 +6836,19 @@ void Audio::setI2SCommFMT_LSB(bool commFMT) {
     return;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// Returns when every DMA buffer has played since the last write. The audio task holds mutex_audioTask here, which
+// pauseResume() waits 300 ms for, and a stop waits for the decoder: so 200 ms at most, and not once a stop has begun.
+void Audio::waitUntilPlayedOut() {
+    constexpr uint32_t MAX_WAIT_MS = 200;
+    const uint32_t     start = millis();
+    while (m_dmaBuffersSent.load(std::memory_order_acquire) - m_dmaSentAtWrite < settings.DMA_DESC_NUM) {
+        if (m_f_lockInBuffer || millis() - start >= MAX_WAIT_MS) return;
+        vTaskDelay(1);
+    }
+}
 void Audio::reconfigI2S() {
 
+    xSemaphoreTake(mutex_i2s, portMAX_DELAY); // playChunk() must not find the channel disabled
     i2s_channel_disable(m_i2s_tx_handle);
 
     if (m_i2s_items.commFMT) {
@@ -6817,13 +6865,24 @@ void Audio::reconfigI2S() {
         m_resampler.lpLeft = {};
         m_resampler.lpRight = {};
         m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_output_sr;
-        AUDIO_LOG_DEBUG("output samplerate is {}", m_i2s_std_cfg.clk_cfg.sample_rate_hz);
     } else {
         m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_i2s_items.sampleRate;
     }
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+
+    // Disabling empties the driver's queue, not the buffers: enabled again, the DMA would replay what had not
+    // been played yet, from the first buffer on and at the new rate. Fill the ring with silence instead.
+    const uint8_t silence[256] = {0};
+    size_t        bytesLoaded = 0;
+    do {
+        bytesLoaded = 0;
+        i2s_channel_preload_data(m_i2s_tx_handle, silence, sizeof(silence), &bytesLoaded);
+    } while (bytesLoaded == sizeof(silence));
+
     i2s_channel_enable(m_i2s_tx_handle);
     m_dmaFreeDesc = settings.DMA_DESC_NUM;
+    xSemaphoreGive(mutex_i2s);
+    if (m_output_sr) AUDIO_LOG_DEBUG("output samplerate is {}", (uint32_t)m_output_sr); // not under the mutex: it may call the application
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::calculateVUlevel(int32_t* buff, size_t len) {

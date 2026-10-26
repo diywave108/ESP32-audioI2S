@@ -407,6 +407,7 @@ class Audio {
     esp_err_t                 I2Sstop();
     void                      zeroI2Sbuff();
     void                      reconfigI2S();
+    void                      waitUntilPlayedOut();
     void                      IIR_calculateCoefficients();
     uint32_t                  streamavail() { return m_client ? m_client->available() : 0; }
     bool                      ts_parsePacket(uint8_t* packet, uint8_t* packetStart, uint8_t* packetLength);
@@ -531,6 +532,7 @@ class Audio {
     } settings;
 
     std::atomic<uint32_t> m_dmaFreeDesc = 0;
+    std::atomic<uint32_t> m_dmaBuffersSent = 0; // on_sent events, monotonic
 
   private:
     File                m_audiofile;
@@ -540,6 +542,7 @@ class Audio {
 
     SemaphoreHandle_t mutex_audioTask;
     SemaphoreHandle_t mutex_audioTaskIsDecoding;
+    SemaphoreHandle_t mutex_i2s; // a write to the I2S channel against its reconfiguration by another task
     TaskHandle_t      m_audioTaskHandle = nullptr;
 
 #pragma GCC diagnostic push
@@ -674,6 +677,16 @@ class Audio {
     size_t     m_ibuffSize = 0;         // log buffer size for audio_info()
     size_t     m_i2s_bytesWritten = 0;  // set in i2s_write() but not used
     size_t     m_work_words = 0;        // calculated in setPinout()
+    // m_i2sWorkBuff holds m_workProcessed processed words, m_workWritten of them accepted by the I2S driver;
+    // the rest are still the first words of SamplesBuff, unprocessed, and are taken from it as they are written.
+    size_t     m_workProcessed = 0;
+    size_t     m_workWritten = 0;
+    uint32_t   m_dmaSentAtWrite = 0;    // m_dmaBuffersSent read just before the last write that was accepted
+    bool       m_f_i2sRingFull = false; // the driver had no free buffer at the last write...
+    uint32_t   m_dmaSentAtRefusal = 0;  // ...and m_dmaBuffersSent read just before that write
+    uint32_t   m_dmaRefusedAtMs = 0;    // when; a ring full for long with no buffer played is a stalled DMA
+    bool       m_f_dmaStallReported = false;
+    bool       m_f_i2sBypassed = false; // the last chunk went to the application, not the I2S output
 
     pid_array m_pidsOfPMT;
     int16_t   m_pidOfAAC;
